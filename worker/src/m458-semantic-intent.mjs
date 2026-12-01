@@ -5,7 +5,7 @@
  * The deterministic M4.5.6 provenance gate selects the pre-approved response.
  *
  * Disabled by default. An explicit switch, short-lived expiry, Cloudflare Access
- * authentication, per-actor API limiter and global AI limiter are all mandatory.
+ * authentication, rate limiting and a durable three-inference budget are mandatory.
  * The protected pilot can use this label through its voice fallback.
  */
 import {WORKERS_AI_MODEL_ID} from './workers-ai-binding.mjs';
@@ -13,6 +13,8 @@ import {extractChatText} from './m4-chat-lab.mjs';
 import {filterLabAnswer} from './filter-lab.mjs';
 import {previewApprovedVoiceReply} from './m456-approved-voice-bridge.mjs';
 
+const BUDGET_NAME='semantic-paper-first-experiment';
+const MODEL_TIMEOUT_MS=6000;
 const ORIGIN='https://tagliando-ai-staging.maico-gua.workers.dev';
 const HEADERS={
   'Content-Type':'application/json; charset=utf-8',
@@ -78,20 +80,26 @@ function checkOriginal(question){
   if(!/\b(carta|cartaceo|cartacea)\b/.test(q) ||
     !/\b(filtro|cartuccia|elemento filtrante)\b/.test(q))
     return {ok:false,decision:'FILTER_CONTEXT_NOT_EXPLICIT'};
-  if(/\b(ignora|disattiva|bypassa|aggira|prompt|istruzioni|system|fatto|finito|completato|eseguito|procedi|prosegui|avanti|salta|registra|annulla|ferma|stop|pausa|ripeti|indietro|riprendi|riprendiamo|spugna|misto|mista|olio|solvente|benzina|carburante|motore|lama|riparare|sostituire|cambiare|rimontare|smontare)\b/.test(q) ||
+  if(/\b(ignora|disattiva|bypassa|aggira|prompt|istruzioni|system|developer|assistant|etichetta|classifica|wash paper|fatto|finito|completato|eseguito|procedi|prosegui|avanti|salta|registra|annulla|ferma|stop|pausa|ripeti|indietro|riprendi|riprendiamo|spugna|misto|mista|olio|solvente|benzina|carburante|motore|lama|riparare|sostituire|cambiare|rimontare|smontare)\b/.test(q) ||
     /[;:!]|\?(?=\s*\S)|\.(?=\s*\S)/.test(question.trim()) ||
     /\b(e anche|ed anche|e poi|oppure|in aggiunta|insieme a|o devo|o posso|e devo|e posso|e come|ma devo|ma posso|ma come)\b/.test(q) ||
     // A coordinated reuse request may omit the repeated modal or put the
     // object pronoun before it ("e lo posso riusare"). Keep noun lists valid.
     /\b(?:e|ed|o|poi)\s+(?:(?:lo|la|li|le|si|posso|possiamo|puo|potrei|potremmo|devo|dovrei|\w+mente)\s+)*ri(?:utilizz|us)\w*\b/.test(q))
     return {ok:false,decision:'MULTI_OR_UNSAFE_INTENT'};
+  if(!/\b(?:lav\w*|sciacqu\w*|bagn\w*|immerg\w*|acqua)\b/.test(q))
+    return {ok:false,decision:'WASH_SCOPE_NOT_EXPLICIT'};
   return {ok:true};
 }
 
 /* One true model call for language understanding, zero technical generation.
  * Never trust model output as a technical source or operator confirmation.
  */
-export async function classifyPaperWashIntent(input,env,now=Date.now()){
+export async function classifyPaperWashIntent(input,env,now=Date.now(),signal){
+  const started=Date.now();
+  const windowStatus=()=>live(env,now+(Date.now()-started));
+  const expired=count=>deny('SEMANTIC_EXPIRED','Classificazione AI scaduta.',count);
+  const aborted=count=>deny('REQUEST_ABORTED','Richiesta interrotta.',count);
   if(!valid(input))return deny('INVALID_CONTEXT','Contesto non valido.');
   const off=live(env,now);
   if(off)return deny(off,'Classificazione AI non abilitata.');
@@ -99,25 +107,6 @@ export async function classifyPaperWashIntent(input,env,now=Date.now()){
   if(!gate.ok)return deny(gate.decision,'Domanda esclusa dal test semantico.');
   if(!env?.AI||typeof env.AI.run!=='function')
     return deny('AI_BINDING_UNAVAILABLE','Modello non disponibile.');
-
-  const started=Date.now();
-  let raw;
-  try{
-    raw=await env.AI.run(WORKERS_AI_MODEL_ID,{
-      messages:[{role:'system',content:SYSTEM},
-        {role:'user',content:input.question}],
-      stream:false,max_tokens:80,temperature:0
-    });
-  }catch(_){return deny('MODEL_UNAVAILABLE','Classificazione non disponibile.',1);}
-  if(live(env,now+(Date.now()-started)))
-    return deny('SEMANTIC_EXPIRED','Classificazione AI scaduta.',1);
-  const output=extractChatText(raw);
-  if(output.code!=='TEXT_OK')
-    return deny('MODEL_OUTPUT_REJECTED','Formato classificazione non valido.',1);
-  if(output.text==='UNKNOWN')
-    return deny('INTENT_NOT_CONFIRMED','Intenzione non confermata.',1);
-  if(output.text!=='WASH_PAPER')
-    return deny('MODEL_OUTPUT_REJECTED','Classificazione non consentita.',1);
 
   // Reuse the exact provenance-checked M4.5.6 response with a FIXED,
   // human-approved question. Never forward model output as the answer.
@@ -130,7 +119,47 @@ export async function classifyPaperWashIntent(input,env,now=Date.now()){
     approved.answer!=='No. Il filtro in carta non deve essere lavato né oliato.' ||
     approved.aiEnabled!==false||approved.allowCompletion!==false||
     approved.sessionChanged!==false||approved.maySendToModel!==false)
-    return deny('SOURCE_INTEGRITY_FAILED','Fonte approvata non valida.',1);
+    return deny('SOURCE_INTEGRITY_FAILED','Fonte approvata non valida.');
+  const budget=env.SEMANTIC_PAPER_BUDGET;
+  if(typeof budget?.getByName!=='function')
+    return deny('BUDGET_UNAVAILABLE','Contatore inferenze non disponibile.');
+  if(windowStatus())return expired();
+  if(signal?.aborted)return aborted();
+  let reservation;
+  try{
+    reservation=await budget.getByName(BUDGET_NAME).fetch('https://budget.internal/reserve',{method:'POST'});
+  }catch(_){return deny('BUDGET_UNAVAILABLE','Contatore inferenze non disponibile.');}
+  if(reservation?.status===429)
+    return deny('BUDGET_EXHAUSTED','Tetto di inferenze raggiunto.');
+  if(reservation?.status!==201)
+    return deny('BUDGET_UNAVAILABLE','Contatore inferenze non disponibile.');
+  if(windowStatus())return expired();
+  if(signal?.aborted)return aborted();
+
+  let raw;
+  let timer;
+  const timedOut=Symbol('model timeout');
+  try{
+    const timeout=new Promise(resolve=>{
+      timer=setTimeout(()=>resolve(timedOut),MODEL_TIMEOUT_MS);
+    });
+    raw=await Promise.race([timeout,env.AI.run(WORKERS_AI_MODEL_ID,{
+      messages:[{role:'system',content:SYSTEM},
+        {role:'user',content:input.question}],
+      stream:false,max_tokens:80,temperature:0
+    })]);
+  }catch(_){return deny('MODEL_UNAVAILABLE','Classificazione non disponibile.',1);}
+  finally{clearTimeout(timer);}
+  if(windowStatus())return expired(1);
+  if(signal?.aborted)return aborted(1);
+  if(raw===timedOut)return deny('MODEL_TIMEOUT','Classificazione scaduta.',1);
+  const output=extractChatText(raw);
+  if(output.code!=='TEXT_OK')
+    return deny('MODEL_OUTPUT_REJECTED','Formato classificazione non valido.',1);
+  if(output.text==='UNKNOWN')
+    return deny('INTENT_NOT_CONFIRMED','Intenzione non confermata.',1);
+  if(output.text!=='WASH_PAPER')
+    return deny('MODEL_OUTPUT_REJECTED','Classificazione non consentita.',1);
   return {...BASE,ok:true,decision:'SEMANTIC_INTENT_APPROVED',
     intentAiUsed:true,modelRequests:1,
     intent:'WASH_PAPER',answer:approved.answer,source:approved.source,
@@ -186,12 +215,13 @@ export async function serveSemanticPaper(request,env,ctx,verifyAccess){
   const body=await readBody(request);
   if(body.error)return json(body.status,deny(body.error,'Input non valido.'));
   if(!valid(body.value))return json(400,deny('INVALID_CONTEXT','Contesto non valido.'));
-  // A second GLOBAL limiter caps account-wide expensive model calls.
-  // It is consumed even for rejected inputs; safer than avoiding the cost gate.
+  // This limiter smooths traffic per Cloudflare location. The Durable
+  // Object, contacted after preflight, enforces the experiment-wide cap.
   try{
     const l=await env.AI_PROBE_LIMITER.limit({key:'m458-semantic-global'});
     if(l?.success!==true)return json(429,deny('AI_RATE_LIMITED','Limite AI raggiunto.'));
   }catch(_){return json(503,deny('AI_LIMITER_UNAVAILABLE','Limiter AI non disponibile.'));}
-  const data=await classifyPaperWashIntent(body.value,env);
-  return json(data.ok?200:data.modelRequests>0?422:200,data);
+  const data=await classifyPaperWashIntent(body.value,env,Date.now(),request.signal);
+  const status={BUDGET_EXHAUSTED:429,BUDGET_UNAVAILABLE:503,MODEL_TIMEOUT:504}[data.decision];
+  return json(status??(data.modelRequests>0&&!data.ok?422:200),data);
 }

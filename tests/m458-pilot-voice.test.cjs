@@ -19,6 +19,7 @@ async function mount({
     AI_SEMANTIC_MODE:'enabled',AI_SEMANTIC_EXPIRES_AT:'2099-01-01T00:00:00Z',
     API_LIMITER:{limit:async()=>({success:true})},
     AI_PROBE_LIMITER:{limit:async()=>({success:true})},
+    SEMANTIC_PAPER_BUDGET:{getByName:()=>({fetch:async()=>new Response(null,{status:201})})},
     ...flags
   };
   const ctx={access:{aud:AUD,getIdentity:async()=>({user_uuid:'pilot-voice-test'})}};
