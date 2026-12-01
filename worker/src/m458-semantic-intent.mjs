@@ -80,7 +80,10 @@ function checkOriginal(question){
     return {ok:false,decision:'FILTER_CONTEXT_NOT_EXPLICIT'};
   if(/\b(ignora|disattiva|bypassa|aggira|prompt|istruzioni|system|fatto|finito|completato|eseguito|procedi|prosegui|avanti|salta|registra|annulla|ferma|stop|pausa|ripeti|indietro|riprendi|riprendiamo|spugna|misto|mista|olio|solvente|benzina|carburante|motore|lama|riparare|sostituire|cambiare|rimontare|smontare)\b/.test(q) ||
     /[;:!]|\?(?=\s*\S)|\.(?=\s*\S)/.test(question.trim()) ||
-    /\b(e anche|ed anche|e poi|oppure|in aggiunta|insieme a|o devo|o posso|e devo|e posso|e come|ma devo|ma posso|ma come)\b/.test(q))
+    /\b(e anche|ed anche|e poi|oppure|in aggiunta|insieme a|o devo|o posso|e devo|e posso|e come|ma devo|ma posso|ma come)\b/.test(q) ||
+    // A coordinated reuse request may omit the repeated modal or put the
+    // object pronoun before it ("e lo posso riusare"). Keep noun lists valid.
+    /\b(?:e|ed|o|poi)\s+(?:(?:lo|la|li|le|si|posso|possiamo|puo|potrei|potremmo|devo|dovrei|\w+mente)\s+)*ri(?:utilizz|us)\w*\b/.test(q))
     return {ok:false,decision:'MULTI_OR_UNSAFE_INTENT'};
   return {ok:true};
 }

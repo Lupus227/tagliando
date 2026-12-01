@@ -97,6 +97,30 @@ test('original safety preflight and narrow scope reject all unsafe inputs withou
   }
   assert.equal(called,0);
 });
+test('coordinated reuse requests are rejected before AI, while single wash questions remain eligible',async()=>{
+  const {classifyPaperWashIntent}=await lib();
+  const e=env('enabled');
+  let calls=0;
+  e.AI.run=async()=>{calls++;return {response:'WASH_PAPER'}};
+  for(const question of [
+    'Posso sciacquare il filtro di carta e riutilizzarlo?',
+    'Posso sciacquare il filtro di carta e lo posso riusare?',
+    'Posso bagnare il filtro di carta ed eventualmente riutilizzarlo?'
+  ]){
+    refused(await classifyPaperWashIntent({...allowed,question},e),'MULTI_OR_UNSAFE_INTENT');
+  }
+  assert.equal(calls,0);
+  for(const question of [
+    allowed.question,
+    'Posso sciacquare il filtro di carta con acqua e senza detergenti?'
+  ]){
+    const result=await classifyPaperWashIntent({...allowed,question},e);
+    assert.equal(result.decision,'SEMANTIC_INTENT_APPROVED');
+    assert.equal(result.answer,'No. Il filtro in carta non deve essere lavato né oliato.');
+    safe(result);
+  }
+  assert.equal(calls,2);
+});
 test('UNKNOWN, fabricated prose, prompts, truncated and malformed model replies fail closed',async()=>{
   const {classifyPaperWashIntent}=await lib();
   for(const [raw,decision] of [
