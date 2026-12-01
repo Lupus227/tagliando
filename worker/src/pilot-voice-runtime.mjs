@@ -1,21 +1,43 @@
 /*
- * M4.5.7 — Inject one narrowly scoped Worker question into the EXISTING
- * PWA voice.js only when SERVED via the Cloudflare Access-protected pilot.
- * The source snapshot and the public PWA remain untouched.
- *
- * Injection point is after the existing anomaly/command/contextual prechecks
- * and before the normal unknown-command fallback. Fail closed if that exact
- * source anchor changes. No general chatbot; no AI or session modification.
+ * Add the read-only Worker replies after the existing command, anomaly and
+ * contextual checks of the Access-protected pilot. The bundled snapshot and
+ * public PWA are left untouched.
  */
 const ANCHOR="     setStatus('Frase riconosciuta ma non prevista: nessuna azione eseguita.');";
+const PRECHECKS=[
+  'if(anomalyFlow){handleAnomalyResponse(transcript);return;}',
+  'const uncertain=ambiguousIntent(transcript);',
+  'const c=commandFor(transcript);',
+  'const contextual=riskFor(transcript);',
+  'if(contextual){',
+  ANCHOR
+];
+const LIFECYCLE=[
+  " function stopAll(message='Dialogo interrotto. Puoi ripartire quando vuoi.'){",
+  ' function handle(transcript,automatic){',
+  ' function listen(automatic){'
+];
+const REQUEST_STATE=String.raw`
+ function cancelWorkerReply(){
+   pendingWorkerReply?.abort();
+   pendingWorkerReply=null;
+ }
+`;
 const ENTRY=String.raw`
      // M4.5.7: SINGLE approved question in the normal voice loop, pilot only.
-     // Priorities remain: anomalous mixed commands, voice commands, riskFor().
-     if(active && !paused && [
+     // Preserve the deterministic path before offering semantic classification.
+     const words=normalize(transcript);
+     const exactQuestion=[
        'posso lavare il filtro in carta',
        'posso lavare filtro in carta',
        'il filtro in carta si puo lavare'
-     ].includes(normalize(transcript))){
+     ].includes(words);
+     const semanticQuestion=!exactQuestion && window.TagliandoContextHelp &&
+       /\b(carta|cartaceo|cartacea)\b/.test(words) &&
+       /\b(filtro|cartuccia|elemento filtrante)\b/.test(words) &&
+       currentOperation()===3 && $('method')?.value==='carta' &&
+       $('stepTitle')?.textContent?.trim()==='Trattamento carta';
+     if(active && !paused && (exactQuestion || semanticQuestion)){
        const scopedTurn=turn;
        const before={
          operationId:currentOperation(),
@@ -39,44 +61,76 @@ const ENTRY=String.raw`
          return;
        }
        const controller=new AbortController();
+       pendingWorkerReply=controller;
+       // Rendering any of these fields invalidates the response, even if the
+       // operator leaves and returns to the same step before the fetch resolves.
+       const observer=new MutationObserver(()=>{
+         if(pendingWorkerReply===controller)cancelWorkerReply();
+       });
+       for(const id of ['counter','method','stepTitle']){
+         observer.observe($(id),{childList:true,characterData:true,subtree:true});
+       }
        const watchdog=setTimeout(()=>controller.abort(),8000);
+       const current=()=>{
+         if(observer.takeRecords().length>0 && pendingWorkerReply===controller)
+           cancelWorkerReply();
+         return same() && pendingWorkerReply===controller;
+       };
        setStatus('Verifico la tua domanda nel Worker, senza cambiare il passaggio.');
-       fetch('/api/lab/voice-bridge',{
-         method:'POST',credentials:'same-origin',
+       const options={
+         method:'POST',credentials:'same-origin',redirect:'error',
          headers:{'Content-Type':'application/json'},
          body:JSON.stringify({...before,question:transcript}),
          signal:controller.signal
-       }).then(async response=>{
+       };
+       const request=semanticQuestion
+         ? fetch('/api/lab/semantic-paper',options)
+         : fetch('/api/lab/voice-bridge',options);
+       const unavailable=()=>{
+         if(!current())return;
+         setStatus('Risposta tecnica non disponibile: nessuna azione eseguita.');
+         vocalize('Non ho una risposta verificata per questa richiesta. Il passaggio non è stato modificato.');
+       };
+       request.then(async response=>{
+         if(!current())return;
+         if(!response.ok){unavailable();return;}
          const data=await response.json();
-         if(!same())return;
-         if(response.ok && data?.decision==='STAGING_APPROVED_REPLY' &&
+         if(!current())return;
+         const accepted=semanticQuestion
+           ? data?.decision==='SEMANTIC_INTENT_APPROVED' &&
+             data.intent==='WASH_PAPER' && data.intentAiUsed===true && data.modelRequests===1
+           : data?.decision==='STAGING_APPROVED_REPLY' && data.modelRequests===0;
+         if(!controller.signal.aborted && accepted && data.ok===true &&
            data.aiEnabled===false && data.canGenerate===false &&
-           data.modelRequests===0 && data.sessionChanged===false &&
-           data.allowCompletion===false && data.maySendToModel===false &&
+           data.sessionChanged===false && data.allowCompletion===false &&
+           data.maySendToModel===false && data.authorizesMaintenance===false &&
+           data.requiresOperatorVerification===true &&
            data.source?.stepId==='RASA-OP-03-P03' &&
            data.source?.revision==='F15.18-R2' &&
+           data.source?.status==='EXPERT_APPROVED_TEXT_ONLY' &&
            data.answer==='No. Il filtro in carta non deve essere lavato né oliato.'){
            setStatus('Risposta approvata dal Worker; il passaggio resta da confermare.');
            vocalize(data.answer);
-         }else{
-           setStatus('Risposta tecnica non autorizzata: nessuna azione eseguita.');
-           vocalize('Non ho una risposta verificata per questa richiesta nel contesto corrente. Il passaggio non è stato modificato.');
-         }
-       }).catch(()=>{
-         if(!same())return;
-         setStatus('Worker non raggiungibile: nessuna azione sulla lavorazione.');
-         vocalize('Il collegamento non è disponibile. Non ho modificato il passaggio.');
-       }).finally(()=>clearTimeout(watchdog));
+         }else unavailable();
+       }).catch(unavailable).finally(()=>{
+         clearTimeout(watchdog);
+         observer.disconnect();
+         if(pendingWorkerReply===controller)pendingWorkerReply=null;
+       });
        return;
      }
 `;
 export function pilotVoiceWithReadOnlyWorkerBridge(original){
   if(typeof original!=='string'||!original.startsWith('/* v0.12.1')||
     original.split(ANCHOR).length!==2 ||
-    !original.includes('const c=commandFor(transcript);') ||
-    !original.includes('const contextual=riskFor(transcript);') ||
-    !original.includes('function listen(automatic)') ||
+    PRECHECKS.some((anchor,index)=>original.indexOf(anchor)<0 ||
+      (index>0 && original.indexOf(anchor)<=original.indexOf(PRECHECKS[index-1]))) ||
+    LIFECYCLE.some(anchor=>original.split(anchor).length!==2) ||
     original.includes('M4.5.7: SINGLE approved question'))
     throw new Error('PILOT_VOICE_SOURCE_CHANGED');
-  return original.replace(ANCHOR,ENTRY+ANCHOR);
+  let enhanced=original.replace(ANCHOR,ENTRY+ANCHOR)
+    .replace(LIFECYCLE[0],' let pendingWorkerReply=null;\n'+REQUEST_STATE+LIFECYCLE[0]);
+  for(const anchor of LIFECYCLE)
+    enhanced=enhanced.replace(anchor,anchor+'\n   cancelWorkerReply();');
+  return enhanced;
 }
