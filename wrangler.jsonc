@@ -23,6 +23,14 @@
   "ai": {
     "binding": "AI"
   },
+  "durable_objects": {
+    "bindings": [
+      { "name": "SEMANTIC_PAPER_BUDGET", "class_name": "SemanticPaperBudget" }
+    ]
+  },
+  "migrations": [
+    { "tag": "semantic-paper-budget-v1", "new_sqlite_classes": ["SemanticPaperBudget"] }
+  ],
   "ratelimits": [
     {
       "name": "AI_PROBE_LIMITER",

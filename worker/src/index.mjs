@@ -267,4 +267,5 @@ const worker = {
       references:[]},origin);
   }
 };
+export {SemanticPaperBudget} from './semantic-paper-budget.mjs';
 export default worker;
