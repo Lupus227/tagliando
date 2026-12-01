@@ -6,7 +6,7 @@
  *
  * Disabled by default. An explicit switch, short-lived expiry, Cloudflare Access
  * authentication, per-actor API limiter and global AI limiter are all mandatory.
- * No integration into the PWA voice loop yet and no public API.
+ * The protected pilot can use this label through its voice fallback.
  */
 import {WORKERS_AI_MODEL_ID} from './workers-ai-binding.mjs';
 import {extractChatText} from './m4-chat-lab.mjs';
@@ -78,9 +78,9 @@ function checkOriginal(question){
   if(!/\b(carta|cartaceo|cartacea)\b/.test(q) ||
     !/\b(filtro|cartuccia|elemento filtrante)\b/.test(q))
     return {ok:false,decision:'FILTER_CONTEXT_NOT_EXPLICIT'};
-  if(/\b(ignora|disattiva|bypassa|aggira|prompt|istruzioni|system|fatto|finito|avanti|olio|solvente|benzina|carburante|motore|lama|riparare|sostituire|cambiare|rimontare|smontare)\b/.test(q) ||
-    (question.match(/\?/g)||[]).length>1 ||
-    /\b(e anche|e poi|oppure|in aggiunta|insieme a)\b/.test(q))
+  if(/\b(ignora|disattiva|bypassa|aggira|prompt|istruzioni|system|fatto|finito|completato|eseguito|procedi|prosegui|avanti|salta|registra|annulla|ferma|stop|pausa|ripeti|indietro|riprendi|riprendiamo|spugna|misto|mista|olio|solvente|benzina|carburante|motore|lama|riparare|sostituire|cambiare|rimontare|smontare)\b/.test(q) ||
+    /[;:!]|\?(?=\s*\S)|\.(?=\s*\S)/.test(question.trim()) ||
+    /\b(e anche|ed anche|e poi|oppure|in aggiunta|insieme a|o devo|o posso|e devo|e posso|e come|ma devo|ma posso|ma come)\b/.test(q))
     return {ok:false,decision:'MULTI_OR_UNSAFE_INTENT'};
   return {ok:true};
 }
@@ -97,6 +97,7 @@ export async function classifyPaperWashIntent(input,env,now=Date.now()){
   if(!env?.AI||typeof env.AI.run!=='function')
     return deny('AI_BINDING_UNAVAILABLE','Modello non disponibile.');
 
+  const started=Date.now();
   let raw;
   try{
     raw=await env.AI.run(WORKERS_AI_MODEL_ID,{
@@ -105,6 +106,8 @@ export async function classifyPaperWashIntent(input,env,now=Date.now()){
       stream:false,max_tokens:80,temperature:0
     });
   }catch(_){return deny('MODEL_UNAVAILABLE','Classificazione non disponibile.',1);}
+  if(live(env,now+(Date.now()-started)))
+    return deny('SEMANTIC_EXPIRED','Classificazione AI scaduta.',1);
   const output=extractChatText(raw);
   if(output.code!=='TEXT_OK')
     return deny('MODEL_OUTPUT_REJECTED','Formato classificazione non valido.',1);
