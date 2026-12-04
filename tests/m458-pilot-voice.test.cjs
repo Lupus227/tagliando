@@ -100,7 +100,7 @@ async function mount({
       get(id)[key]=value;
       for(const observer of observers)observer.records.push({});
     },
-    fireTimeout(){[...timers.values()].find(timer=>timer.ms===8000).fn();}
+    fireTimeout(){[...timers.values()].find(timer=>timer.ms===22000).fn();}
   };
 }
 
@@ -223,3 +223,75 @@ for(const [label,invalidate] of [
     unchanged(pilot);
   });
 }
+
+for(const [status,decision,count] of [
+  [503,'SEMANTIC_EXPIRED',0],
+  [503,'SEMANTIC_DISABLED',0],
+  [504,'MODEL_TIMEOUT',1],
+  [422,'MODEL_OUTPUT_REJECTED',1],
+  [429,'BUDGET_EXHAUSTED',0],
+  [200,'INTENT_NOT_CONFIRMED',1]
+]){
+  test('semantic fallback displays HTTP '+status+' and '+decision,async()=>{
+    const pilot=await mount({intercept:async()=>Response.json({
+      ok:false,decision,modelRequests:count,message:'PRIVATE_PAYLOAD'
+    },{status})});
+    pilot.start();
+    pilot.hear(QUESTION);
+    await tick();
+    assert.equal(pilot.get('voiceStatus').textContent,
+      'Risposta tecnica non disponibile [HTTP '+status+' · '+decision+' · modelRequests='+count+']');
+    assert.equal(pilot.speeches.at(-1).text,
+      'Non ho una risposta verificata per questa richiesta. Il passaggio non è stato modificato.');
+    assert.equal(pilot.requests.length,1);
+    unchanged(pilot);
+  });
+}
+
+for(const [label,intercept,expected] of [
+  ['gateway HTML',async()=>new Response('<html>PRIVATE_PAYLOAD</html>',{status:504}),
+    'HTTP 504 · HTTP_504_NO_JSON · modelRequests=ignoto'],
+  ['arbitrary decision',async()=>Response.json({decision:'<img src=PRIVATE_PAYLOAD>',modelRequests:1}),
+    'HTTP 200 · UNVERIFIED_RESPONSE · modelRequests=ignoto'],
+  ['invalid count',async()=>Response.json({decision:'MODEL_TIMEOUT',modelRequests:'PRIVATE_PAYLOAD'},{status:504}),
+    'HTTP 504 · MODEL_TIMEOUT · modelRequests=ignoto'],
+  ['network error',async()=>{throw Error('PRIVATE_PAYLOAD');},
+    'NETWORK_ERROR · modelRequests=ignoto'],
+  ['abort',async()=>{throw new DOMException('PRIVATE_PAYLOAD','AbortError');},null]
+]){
+  test('semantic diagnostics handle '+label+' without leaking response data',async()=>{
+    const pilot=await mount({intercept});
+    pilot.start();
+    pilot.hear(QUESTION);
+    const before=pilot.get('voiceStatus').textContent;
+    await tick();
+    assert.equal(pilot.get('voiceStatus').textContent,
+      expected===null?before:'Risposta tecnica non disponibile ['+expected+']');
+    assert.equal(pilot.requests.length,1);
+    assert.equal(pilot.speeches.length,expected===null?1:2);
+    unchanged(pilot);
+  });
+}
+
+test('stop while parsing a 504 discards both late diagnostics and speech',async()=>{
+  let complete;
+  let reading=false;
+  const pilot=await mount({intercept:async()=>({
+    status:504,ok:false,json(){
+      reading=true;
+      return new Promise(resolve=>{complete=resolve;});
+    }
+  })});
+  pilot.start();
+  pilot.hear(QUESTION);
+  await tick();
+  assert.equal(reading,true);
+  pilot.get('voiceStop').click();
+  const stopped=pilot.get('voiceStatus').textContent;
+  complete({decision:'MODEL_TIMEOUT',modelRequests:1});
+  await tick();
+  assert.equal(pilot.get('voiceStatus').textContent,stopped);
+  assert.equal(pilot.speeches.length,1);
+  assert.equal(pilot.requests.length,1);
+  unchanged(pilot);
+});

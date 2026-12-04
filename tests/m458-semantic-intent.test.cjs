@@ -287,6 +287,30 @@ test('preflight leaves the budget untouched and all three rehearsal questions fi
   assert.equal(calls,3);
 });
 
+test('a model reply after 10 seconds still returns the approved staging answer',async t=>{
+  const w=await worker();
+  const e=env('enabled');
+  t.mock.timers.enable({apis:['Date','setTimeout']});
+  let entered;
+  const started=new Promise(resolve=>{entered=resolve;});
+  let calls=0;
+  e.AI.run=()=>new Promise(resolve=>{
+    calls++;
+    setTimeout(()=>resolve({response:'WASH_PAPER'}),10000);
+    entered();
+  });
+  const result=w.fetch(post(),e,actor);
+  await started;
+  t.mock.timers.tick(10000);
+  const response=await result;
+  assert.equal(response.status,200);
+  const data=await response.json();
+  safe(data);
+  assert.equal(data.decision,'SEMANTIC_INTENT_APPROVED');
+  assert.equal(data.answer,'No. Il filtro in carta non deve essere lavato né oliato.');
+  assert.equal(calls,1);
+});
+
 test('timeout preserves the spent slot and expiry blocks a delayed positive answer',async t=>{
   const {classifyPaperWashIntent}=await lib();
   t.mock.timers.enable({apis:['Date','setTimeout']});
@@ -297,18 +321,22 @@ test('timeout preserves the spent slot and expiry blocks a delayed positive answ
   const started=new Promise(resolve=>{entered=resolve;});
   const clock=Date.parse('2026-11-22T12:00:00Z');
   t.mock.timers.setTime(clock);
-  e.AI.run=()=>{calls++;entered();return new Promise(()=>{});};
+  let finishLate;
+  e.AI.run=()=>new Promise(resolve=>{calls++;finishLate=resolve;entered();});
   const waiting=classifyPaperWashIntent(allowed,e);
   await started;
-  t.mock.timers.tick(6000);
+  t.mock.timers.tick(15000);
   refused(await waiting,'MODEL_TIMEOUT',1);
+  finishLate({response:'WASH_PAPER'});
+  await Promise.resolve();
+  assert.equal(calls,1);
 
   e.AI.run=async()=>{
     calls++;
     t.mock.timers.tick(1000);
     return {response:'WASH_PAPER'};
   };
-  e.AI_SEMANTIC_EXPIRES_AT='2026-11-22T12:00:07Z';
+  e.AI_SEMANTIC_EXPIRES_AT='2026-11-22T12:00:16Z';
   refused(await classifyPaperWashIntent(allowed,e),'SEMANTIC_EXPIRED',1);
   e.AI_SEMANTIC_EXPIRES_AT=EXP;
   assert.equal((await classifyPaperWashIntent(allowed,e)).ok,true);
