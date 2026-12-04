@@ -17,6 +17,20 @@ const LIFECYCLE=[
   ' function handle(transcript,automatic){',
   ' function listen(automatic){'
 ];
+const ROUTE_HOOKS=[
+  ['lastResult=true;', "lastResult=true; setWorkerRoute('ASR_RICEVUTO');"],
+  ['r.onresult=event=>{\n       if(cycle!==turn)return;',
+    'r.onresult=event=>{\n       if(cycle!==turn||recognition!==r)return;'],
+  ['r.onend=()=>{\n       if(cycle!==turn)return;',
+    'r.onend=()=>{\n       if(cycle!==turn||recognition!==r)return;'],
+  ['if(anomalyFlow){handleAnomalyResponse(transcript);return;}',
+    "if(anomalyFlow){workerNotSent('ANOMALIA');handleAnomalyResponse(transcript);return;}"],
+  ['if(uncertain){',"if(uncertain){\n     workerNotSent('INTENTO_AMBIGUO');"],
+  ['const c=commandFor(transcript);',
+    "const c=commandFor(transcript);\n   if(c)workerNotSent('COMANDO_PRIORITARIO');"],
+  ['if(contextual){',
+    "if(contextual){\n       workerNotSent(contextual.kind==='stop'?'SICUREZZA':'RISPOSTA_CONTESTUALE');"]
+];
 const REQUEST_STATE=String.raw`
  const semanticDecisions=new Set([
    'SEMANTIC_DISABLED','SEMANTIC_EXPIRED','INVALID_CONTEXT','SERVICE_DISABLED',
@@ -40,6 +54,19 @@ const REQUEST_STATE=String.raw`
      ? data.modelRequests : 'ignoto';
    return http+' · '+(known?data.decision:'UNVERIFIED_RESPONSE')+' · modelRequests='+count;
  }
+ function workerContext(){
+   return {
+     op3:currentOperation()===3,
+     carta:$('method')?.value==='carta',
+     trattamento:$('stepTitle')?.textContent?.trim()==='Trattamento carta'
+   };
+ }
+ function setWorkerRoute(phase){
+   const {op3,carta,trattamento}=workerContext();
+   $('pilotWorkerRoute').textContent=phase+
+     ' · op3='+op3+', carta='+carta+', trattamento='+trattamento;
+ }
+ function workerNotSent(code){setWorkerRoute('NON_INOLTRATA: '+code);}
  function cancelWorkerReply(){
    pendingWorkerReply?.abort();
    pendingWorkerReply=null;
@@ -54,11 +81,15 @@ const ENTRY=String.raw`
        'posso lavare filtro in carta',
        'il filtro in carta si puo lavare'
      ].includes(words);
-     const semanticQuestion=!exactQuestion && window.TagliandoContextHelp &&
-       /\b(carta|cartaceo|cartacea)\b/.test(words) &&
-       /\b(filtro|cartuccia|elemento filtrante)\b/.test(words) &&
-       currentOperation()===3 && $('method')?.value==='carta' &&
-       $('stepTitle')?.textContent?.trim()==='Trattamento carta';
+     const {op3,carta,trattamento}=workerContext();
+     const block=!active?'DIALOGO_INATTIVO':paused?'DIALOGO_IN_PAUSA':
+       exactQuestion?'BRIDGE_DETERMINISTICO':
+       !window.TagliandoContextHelp?'SUPPORTO_NON_PRONTO':
+       !/\b(carta|cartaceo|cartacea)\b/.test(words) ||
+       !/\b(filtro|cartuccia|elemento filtrante)\b/.test(words)?'FUORI_PERIMETRO':
+       !op3||!carta||!trattamento?'CONTESTO_NON_VALIDO':null;
+     const semanticQuestion=block===null;
+     if(block)workerNotSent(block);
      if(active && !paused && (exactQuestion || semanticQuestion)){
        const scopedTurn=turn;
        const before={
@@ -78,12 +109,17 @@ const ENTRY=String.raw`
        };
        if(before.operationId!==3||before.filterType!=='carta'||
           before.currentStep!=='Trattamento carta'){
+         workerNotSent('CONTESTO_NON_VALIDO');
          setStatus('Domanda al Worker non inviata: contesto filtro carta non selezionato.');
          vocalize('La risposta sul filtro in carta è disponibile soltanto al passaggio Trattamento carta, nell operazione Filtro aria. Nessun passaggio è stato modificato.');
          return;
        }
        const controller=new AbortController();
        pendingWorkerReply=controller;
+       const traceAbort=()=>{
+         if(pendingWorkerReply===controller)setWorkerRoute('FETCH_ANNULLATA');
+       };
+       if(semanticQuestion)controller.signal.addEventListener('abort',traceAbort,{once:true});
        // Rendering any of these fields invalidates the response, even if the
        // operator leaves and returns to the same step before the fetch resolves.
        const observer=new MutationObserver(()=>{
@@ -95,9 +131,12 @@ const ENTRY=String.raw`
        // Allow the 15 s semantic model timeout plus time for transport and JSON.
        const watchdog=setTimeout(()=>controller.abort(),semanticQuestion?22000:8000);
        const current=()=>{
-         if(observer.takeRecords().length>0 && pendingWorkerReply===controller)
+         if(pendingWorkerReply!==controller || controller.signal.aborted)return false;
+         if(!same() || observer.takeRecords().length>0){
            cancelWorkerReply();
-         return same() && pendingWorkerReply===controller && !controller.signal.aborted;
+           return false;
+         }
+         return true;
        };
        setStatus('Verifico la tua domanda nel Worker, senza cambiare il passaggio.');
        const options={
@@ -106,17 +145,22 @@ const ENTRY=String.raw`
          body:JSON.stringify({...before,question:transcript}),
          signal:controller.signal
        };
+       if(semanticQuestion)setWorkerRoute('FETCH_AVVIATA · semantic-paper');
        const request=semanticQuestion
          ? fetch('/api/lab/semantic-paper',options)
          : fetch('/api/lab/voice-bridge',options);
        const unavailable=(diagnostic)=>{
          if(!current())return;
+         controller.signal.removeEventListener('abort',traceAbort);
          if(semanticQuestion)$('pilotWorkerResult').textContent=diagnostic;
          setStatus('Risposta tecnica non disponibile: nessuna azione eseguita.');
          vocalize('Non ho una risposta verificata per questa richiesta. Il passaggio non è stato modificato.');
        };
        request.then(async response=>{
          if(!current())return;
+         if(semanticQuestion && Number.isInteger(response.status) &&
+           response.status>=100 && response.status<=599)
+           setWorkerRoute('RISPOSTA_RICEVUTA · HTTP '+response.status);
          if(!semanticQuestion && !response.ok){unavailable();return;}
          let data;
          try{data=await response.json();}
@@ -135,14 +179,22 @@ const ENTRY=String.raw`
            data.source?.revision==='F15.18-R2' &&
            data.source?.status==='EXPERT_APPROVED_TEXT_ONLY' &&
            data.answer==='No. Il filtro in carta non deve essere lavato né oliato.'){
+           controller.signal.removeEventListener('abort',traceAbort);
            if(semanticQuestion)
              $('pilotWorkerResult').textContent=semanticDiagnostic(response.status,data,false,true);
            setStatus('Risposta approvata dal Worker; il passaggio resta da confermare.');
            vocalize(data.answer);
          }else unavailable(semanticDiagnostic(response.status,data,false));
        }).catch(error=>{
-         if(error?.name!=='AbortError')unavailable(semanticDiagnostic());
+         if(!current())return;
+         if(error?.name==='AbortError'){
+           if(semanticQuestion)setWorkerRoute('FETCH_ANNULLATA');
+           return;
+         }
+         if(semanticQuestion)setWorkerRoute('ERRORE_RETE');
+         unavailable(semanticDiagnostic());
        }).finally(()=>{
+         controller.signal.removeEventListener('abort',traceAbort);
          clearTimeout(watchdog);
          observer.disconnect();
          if(pendingWorkerReply===controller)pendingWorkerReply=null;
@@ -156,11 +208,16 @@ export function pilotVoiceWithReadOnlyWorkerBridge(original){
     PRECHECKS.some((anchor,index)=>original.indexOf(anchor)<0 ||
       (index>0 && original.indexOf(anchor)<=original.indexOf(PRECHECKS[index-1]))) ||
     LIFECYCLE.some(anchor=>original.split(anchor).length!==2) ||
+    ROUTE_HOOKS.some(([anchor])=>original.split(anchor).length!==2) ||
     original.includes('M4.5.7: SINGLE approved question'))
     throw new Error('PILOT_VOICE_SOURCE_CHANGED');
   let enhanced=original.replace(ANCHOR,ENTRY+ANCHOR)
     .replace(LIFECYCLE[0],' let pendingWorkerReply=null;\n'+REQUEST_STATE+LIFECYCLE[0]);
   for(const anchor of LIFECYCLE)
     enhanced=enhanced.replace(anchor,anchor+'\n   cancelWorkerReply();');
+  enhanced=enhanced.replace(LIFECYCLE[1]+'\n   cancelWorkerReply();',
+    LIFECYCLE[1]+"\n   cancelWorkerReply();\n   setWorkerRoute('HANDLE_AVVIATO');");
+  for(const [anchor,replacement] of ROUTE_HOOKS)
+    enhanced=enhanced.replace(anchor,replacement);
   return enhanced;
 }

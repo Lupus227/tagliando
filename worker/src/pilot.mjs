@@ -41,7 +41,7 @@ function previewHTML(){
     .replace('<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">','')
     .replace('<meta name="apple-mobile-web-app-capable" content="yes">','')
     .replace('<body><main>', '<body><main><section role="alert" style="padding:14px;background:#fff4d2;border:2px solid #a86400;border-radius:8px;margin:15px 0;color:#332700"><strong>COLLAUDO FASE 14.7 — COPIA ISOLATA</strong><p>Non usare questa copia durante una manutenzione reale. La sessione locale è distinta da quella pubblica. I comandi vocali principali rimangono invariati salvo una domanda specifica sul filtro in carta, ora inoltrata in staging al Worker con controlli. Nessun avanzamento automatico; non utilizzare per manutenzione reale.</p></section>')
-    .replace(voiceStatus,voiceStatus+'<p><strong>Ultimo esito Worker</strong><br><span id="pilotWorkerResult" role="status">Nessuna richiesta eseguita</span></p>')
+    .replace(voiceStatus,voiceStatus+'<p><strong>Ultimo esito Worker</strong><br><span id="pilotWorkerResult" role="status">Nessuna richiesta eseguita</span></p><p><strong>Stato invio al Worker</strong><br><span id="pilotWorkerRoute" role="status">In attesa di riconoscimento</span></p>')
     .replace('</body>','<script src="./pilot-connector.js" defer></script><script src="./voice-bridge.js" defer></script></body>');
 }
 export async function servePilot(request, env, ctx, verifyAccess){

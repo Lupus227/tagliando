@@ -88,13 +88,20 @@ async function mount({
   const diagnostic=html.match(/<strong>Ultimo esito Worker<\/strong><br><span id="pilotWorkerResult" role="status">([^<]+)<\/span>/);
   assert.ok(diagnostic,'pilot includes a separate diagnostic');
   get('pilotWorkerResult').textContent=diagnostic[1];
+  const route=html.match(/<strong>Stato invio al Worker<\/strong><br><span id="pilotWorkerRoute" role="status">([^<]+)<\/span>/);
+  assert.ok(route,'pilot includes a separate routing diagnostic');
+  const routeHistory=[route[1]];
+  Object.defineProperty(get('pilotWorkerRoute'),'textContent',{
+    get:()=>routeHistory.at(-1),set:value=>routeHistory.push(value)
+  });
   vm.runInContext(await asset('support.js'),context);
   vm.runInContext(await asset('voice.js'),context);
   listeners.get('DOMContentLoaded')();
   return {
-    get,modelInputs,requests,speeches,recognizers,
+    get,modelInputs,requests,speeches,recognizers,routeHistory,
     get confirmations(){return confirmations;},
     get writes(){return writes;},
+    hide(){context.document.visibilityState='hidden';listeners.get('visibilitychange')();},
     start(){get('voiceDialog').click();speeches.at(-1).onend();},
     hear(text,recognizer=recognizers.at(-1)){
       recognizer.onresult({results:[[{transcript:text}]]});
@@ -152,6 +159,7 @@ test('STOP anomaly and the original Fatto and Ferma dialogo retain priority',asy
   blade.start();
   blade.hear('La lama è crepata');
   assert.match(blade.speeches.at(-1).text,/Interrompi l’intervento sulla lama/);
+  assert.match(blade.get('pilotWorkerRoute').textContent,/^NON_INOLTRATA: SICUREZZA/);
   assert.equal(blade.requests.length,0);
   unchanged(blade);
 
@@ -159,6 +167,7 @@ test('STOP anomaly and the original Fatto and Ferma dialogo retain priority',asy
   pilot.start();
   pilot.hear('Fatto');
   assert.equal(pilot.confirmations,1,'only the original command confirms a step');
+  assert.match(pilot.get('pilotWorkerRoute').textContent,/^NON_INOLTRATA: COMANDO_PRIORITARIO/);
   assert.equal(pilot.requests.length,0);
   pilot.speeches.at(-1).onend();
   pilot.hear('Ferma dialogo');
@@ -202,8 +211,12 @@ for(const [label,options,edit,phrase,expectedRequests,expectedCalls] of [
 for(const [label,invalidate] of [
   ['timeout',pilot=>pilot.fireTimer(22000)],
   ['stop button',pilot=>pilot.get('voiceStop').click()],
-  ['spoken pause', (pilot,recognizer)=>pilot.hear('Aspetta',recognizer)],
-  ['new request', (pilot,recognizer)=>pilot.hear(QUESTION,recognizer)],
+  ['document hidden',pilot=>pilot.hide()],
+  ['new request',pilot=>{
+    pilot.get('voiceStop').click();
+    pilot.start();
+    pilot.hear(QUESTION);
+  }],
   ['step change',pilot=>pilot.mutate('stepTitle','textContent','Ispezione')],
   ['operation changed and restored',pilot=>{
     pilot.mutate('counter','textContent','Operazione 2 di 8');
@@ -221,12 +234,14 @@ for(const [label,invalidate] of [
     pilot.hear(QUESTION);
     await tick();
     assert.equal(releases.length,1);
-    invalidate(pilot,recognizer);
+    invalidate(pilot);
     releases.shift()();
     await tick();
     assert.equal(pilot.requests[0].signal.aborted,true);
     assert.equal(pilot.get('pilotWorkerResult').textContent,'Nessuna richiesta eseguita');
     assert.ok(pilot.speeches.every(speech=>speech.text!==ANSWER));
+    assert.match(pilot.get('pilotWorkerRoute').textContent,
+      label==='new request'?/^FETCH_AVVIATA/:/^FETCH_ANNULLATA/);
     if(label==='new request'){
       releases.shift()();
       await tick();
@@ -280,6 +295,8 @@ for(const [label,intercept,expected] of [
     assert.equal(pilot.get('pilotWorkerResult').textContent,expected??before);
     assert.equal(pilot.requests.length,1);
     assert.equal(pilot.speeches.length,expected===null?1:2);
+    if(label==='network error')
+      assert.match(pilot.get('pilotWorkerRoute').textContent,/^ERRORE_RETE ·/);
     unchanged(pilot);
   });
 }
@@ -321,19 +338,62 @@ test('AI OFF diagnostic survives ASR retries, automatic stop and restart until a
   pilot.hear(QUESTION);
   await tick();
   assert.equal(result(),disabled);
+  const completedRoute=pilot.get('pilotWorkerRoute').textContent;
+  assert.match(completedRoute,/^RISPOSTA_RICEVUTA · HTTP 503/);
   pilot.speeches.at(-1).onend();
   for(let retry=0;retry<3;retry++){
     pilot.recognizers.at(-1).onend();
     if(retry<2)pilot.fireTimer(350);
     assert.equal(result(),disabled);
+    assert.equal(pilot.get('pilotWorkerRoute').textContent,completedRoute);
   }
   assert.match(pilot.get('voiceStatus').textContent,/Non è stata rilevata una risposta/);
   assert.equal(pilot.requests.length,1);
   pilot.start();
   assert.equal(result(),disabled);
+  assert.equal(pilot.get('pilotWorkerRoute').textContent,completedRoute);
   pilot.hear(QUESTION);
   await tick();
   assert.equal(result(),'HTTP 504 · MODEL_TIMEOUT · modelRequests=1');
   assert.equal(pilot.modelInputs.length,0);
+  unchanged(pilot);
+});
+
+test('ASR alone never starts a fetch; onend routes once and reports AI OFF',async()=>{
+  const pilot=await mount({flags:{AI_SEMANTIC_MODE:'disabled'}});
+  pilot.start();
+  const recognizer=pilot.recognizers.at(-1);
+  recognizer.onresult({results:[[{transcript:QUESTION}]]});
+  await tick();
+  assert.equal(pilot.requests.length,0);
+  assert.equal(pilot.get('pilotWorkerRoute').textContent,
+    'ASR_RICEVUTO · op3=true, carta=true, trattamento=true');
+  assert.equal(pilot.get('pilotWorkerResult').textContent,'Nessuna richiesta eseguita');
+
+  recognizer.onend();
+  recognizer.onend();
+  await tick();
+  assert.equal(pilot.requests.length,1);
+  assert.equal(pilot.modelInputs.length,0);
+  assert.deepEqual(pilot.routeHistory.slice(1).map(phase=>phase.split(' · ')[0]),[
+    'ASR_RICEVUTO','HANDLE_AVVIATO','FETCH_AVVIATA','RISPOSTA_RICEVUTA'
+  ]);
+  assert.match(pilot.get('pilotWorkerRoute').textContent,/^RISPOSTA_RICEVUTA · HTTP 503/);
+  assert.equal(pilot.get('pilotWorkerResult').textContent,
+    'HTTP 503 · SEMANTIC_DISABLED · modelRequests=0');
+  unchanged(pilot);
+});
+
+test('context diagnostics report only booleans read from the current DOM',async()=>{
+  const pilot=await mount();
+  pilot.get('counter').textContent='Operazione 4 di 8';
+  pilot.get('method').value='PRIVATE_METHOD';
+  pilot.get('stepTitle').textContent='PRIVATE_STEP';
+  pilot.start();
+  pilot.hear(QUESTION);
+  await tick();
+  assert.equal(pilot.requests.length,0);
+  assert.equal(pilot.get('pilotWorkerRoute').textContent,
+    'NON_INOLTRATA: CONTESTO_NON_VALIDO · op3=false, carta=false, trattamento=false');
   unchanged(pilot);
 });
