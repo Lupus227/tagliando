@@ -84,6 +84,10 @@ async function mount({
       return intercept(request,()=>worker.fetch(request,env,authenticated?ctx:{}));
     }
   });
+  const html=await asset('index.html');
+  const diagnostic=html.match(/<strong>Ultimo esito Worker<\/strong><br><span id="pilotWorkerResult" role="status">([^<]+)<\/span>/);
+  assert.ok(diagnostic,'pilot includes a separate diagnostic');
+  get('pilotWorkerResult').textContent=diagnostic[1];
   vm.runInContext(await asset('support.js'),context);
   vm.runInContext(await asset('voice.js'),context);
   listeners.get('DOMContentLoaded')();
@@ -100,7 +104,12 @@ async function mount({
       get(id)[key]=value;
       for(const observer of observers)observer.records.push({});
     },
-    fireTimeout(){[...timers.values()].find(timer=>timer.ms===22000).fn();}
+    fireTimer(ms){
+      const entry=[...timers].find(([,timer])=>timer.ms===ms);
+      assert.ok(entry,'timer scheduled for '+ms);
+      timers.delete(entry[0]);
+      entry[1].fn();
+    }
   };
 }
 
@@ -115,6 +124,8 @@ test('pilot voices only the deterministic paper answer after a mocked semantic l
   pilot.hear(QUESTION);
   await tick();
   assert.equal(pilot.requests[0].path,'/api/lab/semantic-paper');
+  assert.equal(pilot.get('pilotWorkerResult').textContent,
+    'HTTP 200 · SEMANTIC_INTENT_APPROVED · modelRequests=1');
   assert.equal(pilot.modelInputs.length,1);
   assert.equal(pilot.modelInputs[0].messages[1].content,QUESTION);
   assert.equal(pilot.speeches.at(-1).text,ANSWER);
@@ -189,7 +200,7 @@ for(const [label,options,edit,phrase,expectedRequests,expectedCalls] of [
 }
 
 for(const [label,invalidate] of [
-  ['timeout',pilot=>pilot.fireTimeout()],
+  ['timeout',pilot=>pilot.fireTimer(22000)],
   ['stop button',pilot=>pilot.get('voiceStop').click()],
   ['spoken pause', (pilot,recognizer)=>pilot.hear('Aspetta',recognizer)],
   ['new request', (pilot,recognizer)=>pilot.hear(QUESTION,recognizer)],
@@ -214,6 +225,7 @@ for(const [label,invalidate] of [
     releases.shift()();
     await tick();
     assert.equal(pilot.requests[0].signal.aborted,true);
+    assert.equal(pilot.get('pilotWorkerResult').textContent,'Nessuna richiesta eseguita');
     assert.ok(pilot.speeches.every(speech=>speech.text!==ANSWER));
     if(label==='new request'){
       releases.shift()();
@@ -239,8 +251,8 @@ for(const [status,decision,count] of [
     pilot.start();
     pilot.hear(QUESTION);
     await tick();
-    assert.equal(pilot.get('voiceStatus').textContent,
-      'Risposta tecnica non disponibile [HTTP '+status+' · '+decision+' · modelRequests='+count+']');
+    assert.equal(pilot.get('pilotWorkerResult').textContent,
+      'HTTP '+status+' · '+decision+' · modelRequests='+count);
     assert.equal(pilot.speeches.at(-1).text,
       'Non ho una risposta verificata per questa richiesta. Il passaggio non è stato modificato.');
     assert.equal(pilot.requests.length,1);
@@ -263,10 +275,9 @@ for(const [label,intercept,expected] of [
     const pilot=await mount({intercept});
     pilot.start();
     pilot.hear(QUESTION);
-    const before=pilot.get('voiceStatus').textContent;
+    const before=pilot.get('pilotWorkerResult').textContent;
     await tick();
-    assert.equal(pilot.get('voiceStatus').textContent,
-      expected===null?before:'Risposta tecnica non disponibile ['+expected+']');
+    assert.equal(pilot.get('pilotWorkerResult').textContent,expected??before);
     assert.equal(pilot.requests.length,1);
     assert.equal(pilot.speeches.length,expected===null?1:2);
     unchanged(pilot);
@@ -291,7 +302,38 @@ test('stop while parsing a 504 discards both late diagnostics and speech',async(
   complete({decision:'MODEL_TIMEOUT',modelRequests:1});
   await tick();
   assert.equal(pilot.get('voiceStatus').textContent,stopped);
+  assert.equal(pilot.get('pilotWorkerResult').textContent,'Nessuna richiesta eseguita');
   assert.equal(pilot.speeches.length,1);
   assert.equal(pilot.requests.length,1);
+  unchanged(pilot);
+});
+
+test('AI OFF diagnostic survives ASR retries, automatic stop and restart until a current result replaces it',async()=>{
+  const pilot=await mount({
+    flags:{AI_SEMANTIC_MODE:'disabled'},
+    intercept:(request,send)=>pilot.requests.length===1 ? send() : Promise.resolve(
+      Response.json({decision:'MODEL_TIMEOUT',modelRequests:1,message:'PRIVATE_PAYLOAD'},{status:504}))
+  });
+  const result=()=>pilot.get('pilotWorkerResult').textContent;
+  const disabled='HTTP 503 · SEMANTIC_DISABLED · modelRequests=0';
+  assert.equal(result(),'Nessuna richiesta eseguita');
+  pilot.start();
+  pilot.hear(QUESTION);
+  await tick();
+  assert.equal(result(),disabled);
+  pilot.speeches.at(-1).onend();
+  for(let retry=0;retry<3;retry++){
+    pilot.recognizers.at(-1).onend();
+    if(retry<2)pilot.fireTimer(350);
+    assert.equal(result(),disabled);
+  }
+  assert.match(pilot.get('voiceStatus').textContent,/Non è stata rilevata una risposta/);
+  assert.equal(pilot.requests.length,1);
+  pilot.start();
+  assert.equal(result(),disabled);
+  pilot.hear(QUESTION);
+  await tick();
+  assert.equal(result(),'HTTP 504 · MODEL_TIMEOUT · modelRequests=1');
+  assert.equal(pilot.modelInputs.length,0);
   unchanged(pilot);
 });

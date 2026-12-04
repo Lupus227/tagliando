@@ -30,12 +30,12 @@ const REQUEST_STATE=String.raw`
    'NOT_APPLICABLE','SAFETY_PREFLIGHT_FAILED','REQUEST_ABORTED','MODEL_TIMEOUT',
    'MODEL_UNAVAILABLE','MODEL_OUTPUT_REJECTED','INTENT_NOT_CONFIRMED'
  ]);
- function semanticFailure(status,data,noJson){
+ function semanticDiagnostic(status,data,noJson,approved=false){
    if(!Number.isInteger(status) || status<100 || status>599)
      return 'NETWORK_ERROR · modelRequests=ignoto';
    const http='HTTP '+status;
    if(noJson)return http+' · HTTP_'+status+'_NO_JSON · modelRequests=ignoto';
-   const known=semanticDecisions.has(data?.decision);
+   const known=approved || semanticDecisions.has(data?.decision);
    const count=known && (data.modelRequests===0 || data.modelRequests===1)
      ? data.modelRequests : 'ignoto';
    return http+' · '+(known?data.decision:'UNVERIFIED_RESPONSE')+' · modelRequests='+count;
@@ -111,9 +111,8 @@ const ENTRY=String.raw`
          : fetch('/api/lab/voice-bridge',options);
        const unavailable=(diagnostic)=>{
          if(!current())return;
-         setStatus(semanticQuestion
-           ? 'Risposta tecnica non disponibile ['+diagnostic+']'
-           : 'Risposta tecnica non disponibile: nessuna azione eseguita.');
+         if(semanticQuestion)$('pilotWorkerResult').textContent=diagnostic;
+         setStatus('Risposta tecnica non disponibile: nessuna azione eseguita.');
          vocalize('Non ho una risposta verificata per questa richiesta. Il passaggio non è stato modificato.');
        };
        request.then(async response=>{
@@ -121,7 +120,7 @@ const ENTRY=String.raw`
          if(!semanticQuestion && !response.ok){unavailable();return;}
          let data;
          try{data=await response.json();}
-         catch(_){unavailable(semanticFailure(response.status,null,true));return;}
+         catch(_){unavailable(semanticDiagnostic(response.status,null,true));return;}
          if(!current())return;
          const accepted=semanticQuestion
            ? data?.decision==='SEMANTIC_INTENT_APPROVED' &&
@@ -136,11 +135,13 @@ const ENTRY=String.raw`
            data.source?.revision==='F15.18-R2' &&
            data.source?.status==='EXPERT_APPROVED_TEXT_ONLY' &&
            data.answer==='No. Il filtro in carta non deve essere lavato né oliato.'){
+           if(semanticQuestion)
+             $('pilotWorkerResult').textContent=semanticDiagnostic(response.status,data,false,true);
            setStatus('Risposta approvata dal Worker; il passaggio resta da confermare.');
            vocalize(data.answer);
-         }else unavailable(semanticFailure(response.status,data,false));
+         }else unavailable(semanticDiagnostic(response.status,data,false));
        }).catch(error=>{
-         if(error?.name!=='AbortError')unavailable(semanticFailure());
+         if(error?.name!=='AbortError')unavailable(semanticDiagnostic());
        }).finally(()=>{
          clearTimeout(watchdog);
          observer.disconnect();
