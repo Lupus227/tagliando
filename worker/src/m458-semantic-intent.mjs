@@ -14,7 +14,8 @@ import {filterLabAnswer} from './filter-lab.mjs';
 import {previewApprovedVoiceReply} from './m456-approved-voice-bridge.mjs';
 
 const BUDGET_NAME='semantic-paper-first-experiment';
-const MODEL_TIMEOUT_MS=6000;
+// The staging voice watchdog allows 22 s for this timeout and transport.
+const MODEL_TIMEOUT_MS=15000;
 const ORIGIN='https://tagliando-ai-staging.maico-gua.workers.dev';
 const HEADERS={
   'Content-Type':'application/json; charset=utf-8',

@@ -18,6 +18,28 @@ const LIFECYCLE=[
   ' function listen(automatic){'
 ];
 const REQUEST_STATE=String.raw`
+ const semanticDecisions=new Set([
+   'SEMANTIC_DISABLED','SEMANTIC_EXPIRED','INVALID_CONTEXT','SERVICE_DISABLED',
+   'ORIGIN_DENIED','UNAUTHORIZED','METHOD_NOT_ALLOWED','UNSUPPORTED_CONTENT_TYPE',
+   'BODY_TOO_LARGE','BAD_BODY','RATE_LIMITER_REQUIRED','RATE_LIMITER_UNAVAILABLE',
+   'RATE_LIMITED','AI_RATE_LIMITED','AI_LIMITER_UNAVAILABLE','AI_BINDING_UNAVAILABLE',
+   'BUDGET_EXHAUSTED','BUDGET_UNAVAILABLE','SOURCE_INTEGRITY_FAILED',
+   'FILTER_CONTEXT_NOT_EXPLICIT','MULTI_OR_UNSAFE_INTENT','WASH_SCOPE_NOT_EXPLICIT',
+   'SAFETY_STOP','OPERATOR_STOP','COMMAND','MODEL_REQUIRED','OUT_OF_SCOPE',
+   'QUESTION_NOT_COVERED','INVALID_INPUT','FILTER_TYPE_REQUIRED','KNOWLEDGE_INVALID',
+   'NOT_APPLICABLE','SAFETY_PREFLIGHT_FAILED','REQUEST_ABORTED','MODEL_TIMEOUT',
+   'MODEL_UNAVAILABLE','MODEL_OUTPUT_REJECTED','INTENT_NOT_CONFIRMED'
+ ]);
+ function semanticFailure(status,data,noJson){
+   if(!Number.isInteger(status) || status<100 || status>599)
+     return 'NETWORK_ERROR · modelRequests=ignoto';
+   const http='HTTP '+status;
+   if(noJson)return http+' · HTTP_'+status+'_NO_JSON · modelRequests=ignoto';
+   const known=semanticDecisions.has(data?.decision);
+   const count=known && (data.modelRequests===0 || data.modelRequests===1)
+     ? data.modelRequests : 'ignoto';
+   return http+' · '+(known?data.decision:'UNVERIFIED_RESPONSE')+' · modelRequests='+count;
+ }
  function cancelWorkerReply(){
    pendingWorkerReply?.abort();
    pendingWorkerReply=null;
@@ -70,11 +92,12 @@ const ENTRY=String.raw`
        for(const id of ['counter','method','stepTitle']){
          observer.observe($(id),{childList:true,characterData:true,subtree:true});
        }
-       const watchdog=setTimeout(()=>controller.abort(),8000);
+       // Allow the 15 s semantic model timeout plus time for transport and JSON.
+       const watchdog=setTimeout(()=>controller.abort(),semanticQuestion?22000:8000);
        const current=()=>{
          if(observer.takeRecords().length>0 && pendingWorkerReply===controller)
            cancelWorkerReply();
-         return same() && pendingWorkerReply===controller;
+         return same() && pendingWorkerReply===controller && !controller.signal.aborted;
        };
        setStatus('Verifico la tua domanda nel Worker, senza cambiare il passaggio.');
        const options={
@@ -86,21 +109,25 @@ const ENTRY=String.raw`
        const request=semanticQuestion
          ? fetch('/api/lab/semantic-paper',options)
          : fetch('/api/lab/voice-bridge',options);
-       const unavailable=()=>{
+       const unavailable=(diagnostic)=>{
          if(!current())return;
-         setStatus('Risposta tecnica non disponibile: nessuna azione eseguita.');
+         setStatus(semanticQuestion
+           ? 'Risposta tecnica non disponibile ['+diagnostic+']'
+           : 'Risposta tecnica non disponibile: nessuna azione eseguita.');
          vocalize('Non ho una risposta verificata per questa richiesta. Il passaggio non è stato modificato.');
        };
        request.then(async response=>{
          if(!current())return;
-         if(!response.ok){unavailable();return;}
-         const data=await response.json();
+         if(!semanticQuestion && !response.ok){unavailable();return;}
+         let data;
+         try{data=await response.json();}
+         catch(_){unavailable(semanticFailure(response.status,null,true));return;}
          if(!current())return;
          const accepted=semanticQuestion
            ? data?.decision==='SEMANTIC_INTENT_APPROVED' &&
              data.intent==='WASH_PAPER' && data.intentAiUsed===true && data.modelRequests===1
            : data?.decision==='STAGING_APPROVED_REPLY' && data.modelRequests===0;
-         if(!controller.signal.aborted && accepted && data.ok===true &&
+         if(response.ok && !controller.signal.aborted && accepted && data.ok===true &&
            data.aiEnabled===false && data.canGenerate===false &&
            data.sessionChanged===false && data.allowCompletion===false &&
            data.maySendToModel===false && data.authorizesMaintenance===false &&
@@ -111,8 +138,10 @@ const ENTRY=String.raw`
            data.answer==='No. Il filtro in carta non deve essere lavato né oliato.'){
            setStatus('Risposta approvata dal Worker; il passaggio resta da confermare.');
            vocalize(data.answer);
-         }else unavailable();
-       }).catch(unavailable).finally(()=>{
+         }else unavailable(semanticFailure(response.status,data,false));
+       }).catch(error=>{
+         if(error?.name!=='AbortError')unavailable(semanticFailure());
+       }).finally(()=>{
          clearTimeout(watchdog);
          observer.disconnect();
          if(pendingWorkerReply===controller)pendingWorkerReply=null;
